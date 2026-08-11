@@ -1,0 +1,128 @@
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: banking_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: banking_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgrespassword
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - banking_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d banking_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  tigerbeetle:
+    image: ghcr.io/tigerbeetle/tigerbeetle:0.15.4
+    container_name: banking_tigerbeetle
+    restart: unless-stopped
+    security_opt:
+      - seccomp:unconfined
+    entrypoint: >
+      sh -c "
+      if [ ! -f /data/0_0.tigerbeetle ]; then
+        /tigerbeetle format --cluster=0 --replica=0 --replica-count=1 /data/0_0.tigerbeetle;
+      fi &&
+      /tigerbeetle start --addresses=0.0.0.0:3000 /data/0_0.tigerbeetle
+      "
+    ports:
+      - "3000:3000"
+    volumes:
+      - tigerbeetle_data:/data
+    networks:
+      - banking_network
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: banking_backend
+    restart: unless-stopped
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      PORT: 8080
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: banking_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgrespassword
+      TIGERBEETLE_CLUSTER_ID: 0
+      TIGERBEETLE_ADDRESSES: tigerbeetle:3000
+    env_file:
+      - .env
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      tigerbeetle:
+        condition: service_started
+    networks:
+      - banking_network
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: banking_frontend
+    restart: unless-stopped
+    ports:
+      - "5173:5173"
+    environment:
+      - VITE_API_URL=http://localhost:8080
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    depends_on:
+      - backend
+    networks:
+      - banking_network
+
+  seeder:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: builder
+    container_name: banking_seeder
+    profiles: ["seeder"]
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: banking_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgrespassword
+      TIGERBEETLE_CLUSTER_ID: 0
+      TIGERBEETLE_ADDRESSES: tigerbeetle:3000
+      SEED_FILE_PATH: /scripts/seed_data.json
+      CGO_ENABLED: 1
+    env_file:
+      - .env
+    volumes:
+      - ./scripts:/scripts:ro
+    command: ["go", "run", "cmd/seeder/main.go"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      tigerbeetle:
+        condition: service_started
+    networks:
+      - banking_network
+
+networks:
+  banking_network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  tigerbeetle_data:
